@@ -39,18 +39,85 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  qa:
-    runs-on: ubuntu-latest
+  # The scope gate (actionsqaci.scopedRun): decides once whether a change is docs, changed or
+  # full, and every other job skips on docs and reads the answer.
+  scope:
+    name: Scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      scope: ${{ steps.gate.outputs.scope }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install actions-qa
+        uses: LongTermSupport/actions-qa-ci@a300cf22b89fb2cb6ec7e34a936df80c89c3d6b5 # v0.4.0
+        with:
+          args: version
+
+      - name: Decide the scope of the change
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # A pull request is measured from its base, a push to the default branch from the push
+          # before it, a push to any other branch from its merge base with the default branch. No
+          # base to compare with gives no files, which scope reads as unknown-change: a full run.
+          base="$PR_BASE"
+          if [ "$EVENT" = push ]; then
+            if [ "$REF" = "refs/heads/$DEFAULT" ]; then
+              base="$BEFORE"
+            elif ! base="$(git merge-base "origin/$DEFAULT" "$GITHUB_SHA")"; then
+              base=""
+            fi
+          fi
+          changed=""
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only --no-renames "$base" "$GITHUB_SHA")"
+          fi
+          printf '%s\n' "$changed" |
+            actions-qa scope --event "$EVENT" --ref "$REF" --head-ref "$HEAD_REF" --title "$TITLE" | tee -a "$GITHUB_OUTPUT"
+
+  # The dogfood run, on amd64 and arm64: ts-qa-ci is installed on both, so its build, its rules
+  # and its tests are proven on each. ts-qa has no changed-files mode, so a changed run and a full
+  # run do the same QA; a full run (a change to package.json, the lock file or .github, a manual
+  # run) installs without the npm cache, so a dependency the registry no longer serves is found
+  # there and not hidden by a cache. Only the amd64 leg commits auto-fixes back, so the two legs
+  # never race to push; it checks out the branch so it can push to it, while the arm64 leg checks
+  # out the commit the run is for, so a bot commit pushed meanwhile is not what it tests.
+  qa:
+    name: qa (${{ matrix.runner }})
+    needs: scope
+    # A failed gate leaves the scope empty, which is not docs, so the job runs.
+    if: ${{ !cancelled() && needs.scope.outputs.scope != 'docs' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.runner == 'ubuntu-24.04' && (github.head_ref || github.ref_name) || (github.event.pull_request.head.sha || github.sha) }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ needs.scope.outputs.scope != 'full' && 'npm' || '' }}
 
       - run: npm ci
 
@@ -68,6 +135,7 @@ jobs:
         continue-on-error: true
 
       - name: Commit and push auto-fixes + rebuilt dist
+        if: matrix.runner == 'ubuntu-24.04'
         run: |
           if [ -n "$(git status --porcelain)" ]; then
             git config user.name "github-actions[bot]"
@@ -90,7 +158,7 @@ jobs:
   actions-qa-ci:
     name: actions-qa-ci
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -98,4 +166,4 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: LongTermSupport/actions-qa-ci@2784a484769348f14ed780db9b45cd3a402bf31e # v0.1.0
+      - uses: LongTermSupport/actions-qa-ci@a300cf22b89fb2cb6ec7e34a936df80c89c3d6b5 # v0.4.0
