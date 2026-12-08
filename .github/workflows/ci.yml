@@ -95,7 +95,8 @@ jobs:
   # run do the same QA; a full run (a change to package.json, the lock file or .github, a manual
   # run) installs without the npm cache, so a dependency the registry no longer serves is found
   # there and not hidden by a cache. Only the amd64 leg commits auto-fixes back, so the two legs
-  # never race to push.
+  # never race to push; it checks out the branch so it can push to it, while the arm64 leg checks
+  # out the commit the run is for, so a bot commit pushed meanwhile is not what it tests.
   qa:
     name: qa (${{ matrix.runner }})
     needs: scope
@@ -106,16 +107,17 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
+          ref: ${{ matrix.runner == 'ubuntu-24.04' && (github.head_ref || github.ref_name) || (github.event.pull_request.head.sha || github.sha) }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: ${{ needs.scope.outputs.scope == 'full' && '' || 'npm' }}
+          cache: ${{ needs.scope.outputs.scope != 'full' && 'npm' || '' }}
 
       - run: npm ci
 
